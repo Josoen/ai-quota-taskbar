@@ -1,0 +1,15 @@
+# Local config & credentials
+config.json
+
+# Logs & temp files
+ai_quota.log
+*.log
+*.bak
+*.tmp
+
+# Build artifacts
+*.exe
+*.pdb
+bin/
+obj/
+.vs/

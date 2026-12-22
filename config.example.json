@@ -1,0 +1,16 @@
+{
+  "BaseUrl": "",
+  "ApiKey": "",
+  "Timezone": "Asia/Shanghai",
+  "Window": "auto",
+  "DisplayMode": "remaining",
+  "RefreshSeconds": 30,
+  "TimeoutSeconds": 12,
+  "MaxSlots": 2,
+  "Currency": "$",
+  "Decimals": 2,
+  "DailyLimit": null,
+  "OffsetX": 0,
+  "Mock": false,
+  "Theme": "auto"
+}
