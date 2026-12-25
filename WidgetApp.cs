@@ -31,6 +31,7 @@ namespace AiQuotaTaskbar
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSELEAVE = 0x02A3;
         public const int WM_DISPLAYCHANGE = 0x007E;
+        public const int WM_DPICHANGED = 0x02E0;
 
         public const int HTCLIENT = 1;
         public static readonly IntPtr IDC_ARROW = new IntPtr(32512);
@@ -38,10 +39,13 @@ namespace AiQuotaTaskbar
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_HIDEWINDOW = 0x0080;
+        public const uint SWP_NOOWNERZORDER = 0x0200;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
         public const uint TME_LEAVE = 0x00000002;
 
@@ -82,6 +86,7 @@ namespace AiQuotaTaskbar
         }
 
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string cls, string title);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
@@ -151,10 +156,13 @@ namespace AiQuotaTaskbar
         private readonly IntPtr _arrowCursor;
         private readonly IntPtr _sizeWeCursor;
         private IntPtr _lastTrayHwnd = IntPtr.Zero;
+        private IntPtr _lastRebarHwnd = IntPtr.Zero;
         private Native.RECT _lastTrayRect;
         private Native.RECT _lastAnchorRect;
+        private int _lastWidgetX;
         private int _lastWidth;
         private int _lastHeight;
+        private bool _rebarReserved;
         private bool _lastHidden;
         private bool _shownOnce;
         private string _lastRenderKey = "";
@@ -168,6 +176,7 @@ namespace AiQuotaTaskbar
 
         private readonly SynchronizationContext _uiCtx;
         private float _dpiScale = 1.0f;
+        private float _trayScale = 1.0f;
 
         public TaskbarWidget()
         {
@@ -199,7 +208,7 @@ namespace AiQuotaTaskbar
             _refreshTimer.Tick += (s, e) => TriggerFetchAsync();
 
             _trackTimer = new System.Windows.Forms.Timer();
-            _trackTimer.Interval = 500;
+            _trackTimer.Interval = 250;
             _trackTimer.Tick += (s, e) => SyncPositionAndVisibility(false);
 
             _hoverShowTimer = new System.Windows.Forms.Timer();
@@ -405,10 +414,22 @@ namespace AiQuotaTaskbar
 
         private void UpdateDpiScale()
         {
+            UpdateDpiScale(IntPtr.Zero);
+        }
+
+        private void UpdateDpiScale(IntPtr preferredHwnd)
+        {
+            IntPtr target = preferredHwnd;
+            if (target == IntPtr.Zero) target = _lastTrayHwnd;
+            if (target == IntPtr.Zero) target = Native.FindWindow("Shell_TrayWnd", null);
+            if (target == IntPtr.Zero) target = Handle;
             try
             {
-                uint dpi = Native.GetDpiForWindow(Handle);
-                if (dpi >= 96) { _dpiScale = dpi / 96.0f; return; }
+                if (target != IntPtr.Zero)
+                {
+                    uint dpi = Native.GetDpiForWindow(target);
+                    if (dpi >= 96) { _dpiScale = dpi / 96.0f; return; }
+                }
             }
             catch { }
             try
@@ -419,9 +440,128 @@ namespace AiQuotaTaskbar
             catch { _dpiScale = 1.0f; }
         }
 
+        private static int ScalePx(float px, float scale)
+        {
+            return Math.Max(1, (int)Math.Round(px * scale));
+        }
+
         private int S(float px)
         {
-            return Math.Max(1, (int)Math.Round(px * _dpiScale));
+            return ScalePx(px, _dpiScale);
+        }
+
+        private static bool CanReserveRebar(IntPtr tray, IntPtr rebar, Native.RECT tr, Native.RECT ar, Native.RECT rr)
+        {
+            if (tray == IntPtr.Zero || rebar == IntPtr.Zero) return false;
+            if ((tr.Right - tr.Left) <= (tr.Bottom - tr.Top)) return false;
+            if (rr.Bottom <= rr.Top || rr.Right <= rr.Left) return false;
+            if (rr.Left >= ar.Left) return false;
+            if (Math.Abs(rr.Top - tr.Top) > 4 || Math.Abs(rr.Bottom - tr.Bottom) > 4) return false;
+            return true;
+        }
+
+        private static void SetChildWidthKeepPos(IntPtr hwnd, int width, int height)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || width <= 0 || height <= 0) return;
+            Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, width, height,
+                Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+
+        private void ApplyRebarReservation(IntPtr tray, Native.RECT tr, Native.RECT ar, int desiredRight)
+        {
+            var rebar = Native.FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
+            if (rebar == IntPtr.Zero)
+            {
+                _lastRebarHwnd = IntPtr.Zero;
+                _rebarReserved = false;
+                return;
+            }
+
+            Native.RECT rr;
+            if (!Native.GetWindowRect(rebar, out rr) || !CanReserveRebar(tray, rebar, tr, ar, rr))
+                return;
+
+            int minRebarW = ScalePx(48, _trayScale);
+            int targetRight = Math.Min(ar.Left, Math.Max(rr.Left + minRebarW, desiredRight));
+            int targetW = targetRight - rr.Left;
+            int rebarH = rr.Bottom - rr.Top;
+
+            if (rr.Right != targetRight)
+                SetChildWidthKeepPos(rebar, targetW, rebarH);
+
+            // Also shrink MSTaskSwWClass if ReBarWindow32 did not propagate the resize
+            var taskSw = Native.FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+            if (taskSw != IntPtr.Zero)
+            {
+                Native.RECT sr;
+                if (Native.GetWindowRect(taskSw, out sr) && sr.Right != targetRight && targetRight > sr.Left)
+                    SetChildWidthKeepPos(taskSw, targetRight - sr.Left, sr.Bottom - sr.Top);
+            }
+
+            _lastRebarHwnd = rebar;
+            _rebarReserved = targetRight < ar.Left;
+        }
+
+        private void RestoreRebarWidth()
+        {
+            if (!_rebarReserved) return;
+
+            var tray = _lastTrayHwnd != IntPtr.Zero && Native.IsWindow(_lastTrayHwnd)
+                ? _lastTrayHwnd
+                : Native.FindWindow("Shell_TrayWnd", null);
+            if (tray == IntPtr.Zero || !Native.IsWindow(tray))
+            {
+                _lastRebarHwnd = IntPtr.Zero;
+                _rebarReserved = false;
+                return;
+            }
+
+            var rebar = _lastRebarHwnd != IntPtr.Zero && Native.IsWindow(_lastRebarHwnd)
+                ? _lastRebarHwnd
+                : Native.FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
+            var anchor = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+            if (rebar == IntPtr.Zero || anchor == IntPtr.Zero)
+            {
+                _lastRebarHwnd = IntPtr.Zero;
+                _rebarReserved = false;
+                return;
+            }
+
+            Native.RECT tr, ar, rr;
+            if (Native.GetWindowRect(tray, out tr) &&
+                Native.GetWindowRect(anchor, out ar) &&
+                Native.GetWindowRect(rebar, out rr) &&
+                CanReserveRebar(tray, rebar, tr, ar, rr))
+            {
+                int fullW = ar.Left - rr.Left;
+                if (fullW > 0 && rr.Right != ar.Left)
+                    SetChildWidthKeepPos(rebar, fullW, rr.Bottom - rr.Top);
+
+                var taskSw = Native.FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+                if (taskSw != IntPtr.Zero)
+                {
+                    Native.RECT sr;
+                    if (Native.GetWindowRect(taskSw, out sr) && sr.Right != ar.Left && ar.Left > sr.Left)
+                        SetChildWidthKeepPos(taskSw, ar.Left - sr.Left, sr.Bottom - sr.Top);
+                }
+            }
+
+            _lastRebarHwnd = IntPtr.Zero;
+            _rebarReserved = false;
+        }
+
+        private int ComputeMaxOffsetX(Native.RECT tr, Native.RECT ar, int widgetW, float scale)
+        {
+            int gap = ScalePx(4, scale);
+            int minLeft = tr.Left + ScalePx(120, scale);
+            var rebar = Native.FindWindowEx(_lastTrayHwnd, IntPtr.Zero, "ReBarWindow32", null);
+            if (rebar != IntPtr.Zero)
+            {
+                Native.RECT rr;
+                if (Native.GetWindowRect(rebar, out rr) && CanReserveRebar(_lastTrayHwnd, rebar, tr, ar, rr))
+                    minLeft = rr.Left + ScalePx(48, scale);
+            }
+            return Math.Max(0, ar.Left - widgetW - gap - minLeft);
         }
 
         private bool IsFullscreenOverMonitor(IntPtr trayHwnd)
@@ -458,6 +598,7 @@ namespace AiQuotaTaskbar
             {
                 if (!_lastHidden)
                 {
+                    RestoreRebarWidth();
                     Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
                     _lastHidden = true;
                     _shownOnce = false;
@@ -471,6 +612,7 @@ namespace AiQuotaTaskbar
                 if (!_lastHidden)
                 {
                     HidePopup();
+                    RestoreRebarWidth();
                     Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
                     _lastHidden = true;
                     _shownOnce = false;
@@ -478,6 +620,11 @@ namespace AiQuotaTaskbar
                 return;
             }
 
+            bool trayChanged = tray != _lastTrayHwnd;
+            if (trayChanged && _lastTrayHwnd != IntPtr.Zero)
+                RestoreRebarWidth();
+
+            UpdateDpiScale(tray);
             var anchor = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
             Native.RECT tr, ar;
             Native.GetWindowRect(tray, out tr);
@@ -487,7 +634,7 @@ namespace AiQuotaTaskbar
                 ar = new Native.RECT { Left = tr.Right - S(160), Top = tr.Top, Right = tr.Right, Bottom = tr.Bottom };
 
             bool changed = forceRender ||
-                           tray != _lastTrayHwnd ||
+                           trayChanged ||
                            !RectEq(tr, _lastTrayRect) ||
                            !RectEq(ar, _lastAnchorRect) ||
                            _lastHidden;
@@ -496,15 +643,19 @@ namespace AiQuotaTaskbar
             _lastTrayRect = tr;
             _lastAnchorRect = ar;
 
+            if (Native.GetOwner(Handle) != tray)
+                Native.SetOwner(Handle, tray);
+
             if (!changed)
             {
-                if (Native.GetOwner(Handle) != tray)
-                    Native.SetOwner(Handle, tray);
+                // Re-apply reservation if Explorer re-laid out ReBarWindow32 back to full width
+                if (_shownOnce && !_lastHidden && _lastWidth > 0)
+                {
+                    int gap = ScalePx(4, _trayScale);
+                    ApplyRebarReservation(tray, tr, ar, _lastWidgetX - gap);
+                }
                 return;
             }
-
-            if (tray != _lastTrayHwnd || Native.GetOwner(Handle) != tray)
-                Native.SetOwner(Handle, tray);
 
             _lastHidden = false;
             RenderAndPosition(false);
@@ -530,6 +681,9 @@ namespace AiQuotaTaskbar
             {
                 var tray = Native.FindWindow("Shell_TrayWnd", null);
                 if (tray == IntPtr.Zero) return;
+                if (_lastTrayHwnd != IntPtr.Zero && _lastTrayHwnd != tray)
+                    RestoreRebarWidth();
+                UpdateDpiScale(tray);
                 var anchor = Native.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
                 Native.GetWindowRect(tray, out _lastTrayRect);
                 if (anchor != IntPtr.Zero)
@@ -541,16 +695,19 @@ namespace AiQuotaTaskbar
             }
             else if (_lastTrayHwnd != IntPtr.Zero)
             {
+                UpdateDpiScale(_lastTrayHwnd);
                 AttachOwner(_lastTrayHwnd);
             }
 
             int trayH = Math.Max(S(32), _lastTrayRect.Bottom - _lastTrayRect.Top);
             float scale = trayH / 40.0f;
+            _trayScale = scale;
             float fontSize = Math.Max(11.0f, (float)Math.Round(15.0f * scale));
             float iconSize = (float)Math.Round(18.0f * scale);
             float iconGap = (float)Math.Round(6.0f * scale);
-            int padX = S(8);
-            int slotGap = S(14);
+            int padX = ScalePx(8, scale);
+            int slotGap = ScalePx(14, scale);
+            int edgeGap = ScalePx(4, scale);
 
             var items = BuildRenderItems();
             bool dark = IsDarkTheme();
@@ -592,14 +749,19 @@ namespace AiQuotaTaskbar
 
             using (var bmp = RenderBitmap(w, h, items, slotWidths, barWidths, slotGap, padX, fontSize, iconSize, iconGap, dark))
             {
-                int x = _lastAnchorRect.Left - w - S(4) - _cfg.OffsetX;
-                int minX = _lastTrayRect.Left + S(120);
-                if (x < minX) x = minX;
+                int maxOffset = ComputeMaxOffsetX(_lastTrayRect, _lastAnchorRect, w, scale);
+                int effectiveOffset = Math.Max(0, Math.Min(_cfg.OffsetX, maxOffset));
+                int x = _lastAnchorRect.Left - w - edgeGap - effectiveOffset;
                 int y = _lastTrayRect.Top;
 
-                ApplyLayeredBitmap(bmp, x, y);
+                _lastWidgetX = x;
                 _lastWidth = w;
                 _lastHeight = h;
+
+                if (!_lastHidden && _lastTrayHwnd != IntPtr.Zero)
+                    ApplyRebarReservation(_lastTrayHwnd, _lastTrayRect, _lastAnchorRect, x - edgeGap);
+
+                ApplyLayeredBitmap(bmp, x, y);
 
                 if (!_lastHidden && !_shownOnce)
                 {
@@ -992,6 +1154,8 @@ namespace AiQuotaTaskbar
             if (m.Msg == _wmTaskbarCreated && _wmTaskbarCreated != 0)
             {
                 _lastTrayHwnd = IntPtr.Zero;
+                _lastRebarHwnd = IntPtr.Zero;
+                _rebarReserved = false;
                 _shownOnce = false;
                 _lastRenderKey = "";
                 SyncPositionAndVisibility(true);
@@ -1010,6 +1174,8 @@ namespace AiQuotaTaskbar
                     break;
 
                 case Native.WM_DISPLAYCHANGE:
+                case Native.WM_DPICHANGED:
+                    _lastRenderKey = "";
                     UpdateDpiScale();
                     SyncPositionAndVisibility(true);
                     break;
@@ -1023,7 +1189,8 @@ namespace AiQuotaTaskbar
                         if (Math.Abs(dx) > 4) _dragMoved = true;
                         if (_dragMoved)
                         {
-                            _cfg.OffsetX = Math.Max(0, _dragStartOffsetX + dx);
+                            int maxOffset = ComputeMaxOffsetX(_lastTrayRect, _lastAnchorRect, _lastWidth, _trayScale);
+                            _cfg.OffsetX = Math.Max(0, Math.Min(maxOffset, _dragStartOffsetX + dx));
                             RenderAndPosition(false);
                         }
                         break;
@@ -1110,6 +1277,7 @@ namespace AiQuotaTaskbar
         {
             if (_disposed) return;
             _disposed = true;
+            RestoreRebarWidth();
             _refreshTimer.Dispose();
             _trackTimer.Dispose();
             _hoverShowTimer.Dispose();
@@ -1560,7 +1728,15 @@ namespace AiQuotaTaskbar
             using (var mutex = new Mutex(true, "Local\\AiQuotaTaskbar_SingleInstance", out createdNew))
             {
                 if (!createdNew) return;
-                Native.SetProcessDPIAware();
+                try
+                {
+                    if (!Native.SetProcessDpiAwarenessContext(Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+                        Native.SetProcessDPIAware();
+                }
+                catch
+                {
+                    Native.SetProcessDPIAware();
+                }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 using (var widget = new TaskbarWidget())
